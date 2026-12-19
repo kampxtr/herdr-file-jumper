@@ -1,0 +1,14 @@
+{
+  "place": "none",
+  "title": "File Jumper",
+  "overlay": { "kind": "popup", "at": "top", "offset": 40, "width": 640 },
+  "palette": [
+    {
+      "title": "File Jumper: Open recent file",
+      "command": "mod.open",
+      "args": { "name": "file-jumper" },
+      "words": "recent files jump editor open",
+      "group": "Files"
+    }
+  ]
+}

@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+# file-jumper CLI — pick a recently modified project file with fzf and open it.
+# Reads the same config as the Herdr mod: ~/.config/file-jumper/config.json
+#
+# Usage:
+#   file-jumper [editor]        pick a recent file with fzf and open it (default editor: code)
+#   file-jumper list            print the recent files without fzf
+#   file-jumper init            create the config file with the defaults
+#   file-jumper config          print the config file path
+#   file-jumper -h | --help
+
+set -e
+
+# Same path the Herdr mod uses (~/.config/file-jumper/config.json).
+CONFIG_DIR="${FILE_JUMPER_CONFIG_DIR:-$HOME/.config/file-jumper}"
+CONFIG_FILE="${FILE_JUMPER_CONFIG:-$CONFIG_DIR/config.json}"
+DEFAULT_EXTENSIONS=(.cs .md)
+DEFAULT_COUNT=10
+EXCLUDES=(.git node_modules)
+
+# Platform detection: the only place this script looks at uname(1). Everything
+# below uses these resolved values instead of checking the OS again.
+case "$(uname -s)" in
+  Darwin)
+    STAT_ARGS=(-f $'%m\t%N')   # BSD stat
+    OPEN_CMD=(open)            # system default opener
+    HAS_OPEN_APP=1             # `open -a <App>` works
+    ;;
+  MINGW*|MSYS*|CYGWIN*)
+    STAT_ARGS=(-c $'%Y\t%n')   # GNU stat
+    OPEN_CMD=(cmd //c start "") # system default opener
+    HAS_OPEN_APP=0
+    ;;
+  *)
+    STAT_ARGS=(-c $'%Y\t%n')   # GNU stat
+    OPEN_CMD=(xdg-open)        # system default opener
+    HAS_OPEN_APP=0
+    ;;
+esac
+
+# Resolved once: can a named Obsidian app bundle be launched?
+OBSIDIAN_APP=0
+if [[ "$HAS_OPEN_APP" -eq 1 ]] && open -Ra Obsidian >/dev/null 2>&1; then
+  OBSIDIAN_APP=1
+fi
+
+ROOT="$(pwd)"
+EXTENSIONS=("${DEFAULT_EXTENSIONS[@]}")
+ALL_FILES=0
+COUNT="$DEFAULT_COUNT"
+# Shared with the Herdr mod: config.json's "defaultEditor" (default "vim").
+DEFAULT_EDITOR="vim"
+
+usage() {
+  cat <<'EOF'
+file-jumper — pick a recently modified project file and open it
+
+Usage:
+  file-jumper [editor]     Pick a recent file with fzf and open it.
+                           editor: vim, code, obsidian, system (system default app),
+                           or any other command handed to the system opener.
+                           Without editor, config's "defaultEditor" is used
+                           (default: vim, the same setting the Herdr mod uses).
+  file-jumper list         Print the recent files (same list fzf shows).
+  file-jumper init         Create the config file with the defaults.
+  file-jumper config       Print the config file path (creates the file if missing).
+  file-jumper -h|--help    Show this help.
+
+Config: ~/.config/file-jumper/config.json
+  { "extensions": [".cs", ".md"], "count": 10, "defaultEditor": "vim" }
+  "extensions": [] shows every file; optional "exclude": ["bin", "obj"] adds
+  folder names to skip on top of .git and node_modules (the default).
+  "defaultEditor": vim | code | obsidian | system.
+
+Environment:
+  FILE_JUMPER_CONFIG       Path of the config file (overrides the default).
+  FILE_JUMPER_CONFIG_DIR   Folder of the config file.
+
+Examples:
+  recent                   recent file, open with config's defaultEditor (vim)
+  recent code              recent file, open with VS Code
+  recent vim               recent file, open in Vim in this terminal
+  recent obsidian          recent file, open with Obsidian
+EOF
+}
+
+init_config() {
+  local quiet="${1:-}"
+  mkdir -p "$CONFIG_DIR"
+  if [[ ! -f "$CONFIG_FILE" ]]; then
+    cat > "$CONFIG_FILE" <<'JSON'
+{
+  "extensions": [".cs", ".md"],
+  "count": 10,
+  "defaultEditor": "vim"
+}
+JSON
+    if [[ -z "$quiet" ]]; then
+      echo "Created $CONFIG_FILE"
+    fi
+  elif [[ -z "$quiet" ]]; then
+    echo "Config already exists: $CONFIG_FILE"
+  fi
+}
+
+# Fills EXTENSIONS, ALL_FILES, COUNT and EXCLUDES from CONFIG_FILE (defaults when absent).
+load_config() {
+  EXTENSIONS=("${DEFAULT_EXTENSIONS[@]}")
+  EXCLUDES=(.git node_modules)
+  COUNT="$DEFAULT_COUNT"
+  DEFAULT_EDITOR="vim"
+  ALL_FILES=0
+  if [[ ! -f "$CONFIG_FILE" ]]; then
+    return 0
+  fi
+
+  local text re inner raw ext lower
+  text="$(tr -d '\r\n' < "$CONFIG_FILE")"
+
+  re='"extensions"[[:space:]]*:[[:space:]]*\[([^]]*)\]'
+  if [[ "$text" =~ $re ]]; then
+    inner="${BASH_REMATCH[1]}"
+    EXTENSIONS=()
+    local IFS=','
+    for raw in $inner; do
+      raw="${raw//\"/}"
+      raw="${raw//[[:space:]]/}"
+      if [[ -z "$raw" ]]; then
+        continue
+      fi
+      raw="${raw#\*}"
+      if [[ "$raw" != .* ]]; then
+        raw=".$raw"
+      fi
+      lower="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
+      EXTENSIONS+=("$lower")
+    done
+    unset IFS
+  fi
+  if [[ ${#EXTENSIONS[@]} -eq 0 ]]; then
+    ALL_FILES=1
+  fi
+
+  re='"exclude"[[:space:]]*:[[:space:]]*\[([^]]*)\]'
+  if [[ "$text" =~ $re ]]; then
+    inner="${BASH_REMATCH[1]}"
+    local IFS=','
+    for raw in $inner; do
+      raw="${raw//\"/}"
+      raw="${raw//[[:space:]]/}"
+      if [[ -z "$raw" ]]; then
+        continue
+      fi
+      if [[ " ${EXCLUDES[*]} " != *" $raw "* ]]; then
+        EXCLUDES+=("$raw")
+      fi
+    done
+    unset IFS
+  fi
+
+  re='"count"[[:space:]]*:[[:space:]]*([0-9]+)'
+  if [[ "$text" =~ $re ]]; then
+    COUNT="${BASH_REMATCH[1]}"
+    if [[ "$COUNT" -lt 1 ]]; then
+      COUNT="$DEFAULT_COUNT"
+    fi
+  fi
+
+  re='"defaultEditor"[[:space:]]*:[[:space:]]*"([^"]*)"'
+  if [[ "$text" =~ $re ]]; then
+    lower="$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')"
+    case "$lower" in
+      vim|code|obsidian|system)
+        DEFAULT_EDITOR="$lower"
+        ;;
+      default)
+        DEFAULT_EDITOR="system"
+        ;;
+    esac
+  fi
+}
+
+# Prints the newest COUNT matching files, one relative path per line.
+list_files() {
+  local stat_args=("${STAT_ARGS[@]}") find_args=("$ROOT")
+  local first=1 name ext
+
+  # Skip .git, node_modules and any extra configured folder names.
+  find_args+=("(")
+  for name in "${EXCLUDES[@]}"; do
+    if [[ $first -eq 1 ]]; then first=0; else find_args+=(-o); fi
+    find_args+=(-name "$name")
+  done
+  find_args+=(")" -prune -o -type f)
+
+  if [[ $ALL_FILES -eq 0 ]]; then
+    find_args+=(\()
+    first=1
+    for ext in "${EXTENSIONS[@]}"; do
+      if [[ $first -eq 1 ]]; then first=0; else find_args+=(-o); fi
+      find_args+=(-iname "*$ext")
+    done
+    find_args+=(\))
+  fi
+
+  find_args+=(-exec stat "${stat_args[@]}" {} +)
+
+  # Newest first; strip the leading "<mtime><TAB>" and the root prefix.
+  ( find "${find_args[@]}" 2>/dev/null || true ) \
+    | sort -t $'\t' -k1,1nr -k2,2 \
+    | head -n "$COUNT" \
+    | cut -f2- \
+    | while IFS= read -r line; do
+        printf '%s\n' "${line#"$ROOT"/}"
+      done
+}
+
+open_path() {
+  local target="$1"
+  if ! "${OPEN_CMD[@]}" "$target" >/dev/null 2>&1; then
+    echo "file-jumper: could not open $target with ${OPEN_CMD[0]}" >&2
+  fi
+}
+
+open_file() {
+  local editor="$1" file="$2"
+  case "$editor" in
+    vim|nvim)
+      "$editor" "$file"
+      ;;
+    code|code-insiders|cursor)
+      "$editor" "$file"
+      ;;
+    obsidian)
+      if [[ "$OBSIDIAN_APP" -eq 1 ]]; then
+        open -a Obsidian "$file"
+      else
+        open_path "$file"
+      fi
+      ;;
+    *)
+      open_path "$file"
+      ;;
+  esac
+}
+
+run_recent() {
+  local editor="$1" files file exts
+  init_config quiet
+  load_config
+  if [[ -z "$editor" ]]; then
+    editor="$DEFAULT_EDITOR"
+  fi
+
+  if ! command -v fzf >/dev/null 2>&1; then
+    echo "file-jumper: fzf is not installed. Install it with: brew install fzf" >&2
+    exit 1
+  fi
+
+  files="$(list_files)"
+  if [[ -z "$files" ]]; then
+    if [[ $ALL_FILES -eq 1 ]]; then
+      exts="all files"
+    else
+      exts="${EXTENSIONS[*]}"
+    fi
+    echo "file-jumper: no matching files in $ROOT (looking for: $exts)" >&2
+    return 0
+  fi
+
+  # --no-sort keeps the recency order while typing a filter.
+  file="$(printf '%s\n' "$files" | fzf \
+    --height=80% \
+    --reverse \
+    --border \
+    --no-sort \
+    --prompt="Recent Files > ")"
+  if [[ -z "$file" ]]; then
+    return 0
+  fi
+
+  open_file "$editor" "$file"
+}
+
+main() {
+  if [[ ! -d "$ROOT" ]]; then
+    echo "file-jumper: not a folder: $ROOT" >&2
+    exit 1
+  fi
+
+  local cmd="${1:-recent}"
+  case "$cmd" in
+    -h|--help|help)
+      usage
+      ;;
+    init)
+      init_config
+      ;;
+    config|path)
+      init_config quiet
+      echo "$CONFIG_FILE"
+      ;;
+    list)
+      init_config quiet
+      load_config
+      list_files
+      ;;
+    recent)
+      run_recent "${2:-}"
+      ;;
+    *)
+      # Shorthand: `file-jumper vim` is `file-jumper recent vim`.
+      run_recent "$cmd"
+      ;;
+  esac
+}
+
+main "$@"
