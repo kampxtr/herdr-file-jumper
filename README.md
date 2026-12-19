@@ -224,20 +224,3 @@ file-jumper/
         └── file-jumper  CLI 模式脚本（fzf）
 ```
 
-> `mod.json` 和 `main.js` 是 Herdr 规定必须放在 mod 根目录的两个文件；`main.js` 只有一行 `export { default } from "./src/RecentFiles.js"`，其余代码全部在 `src/`。
-
-## 设计说明（对应 `plan.md`）
-
-- `RecentFiles`（`src/RecentFiles.js`）组合四个模块：
-  - `FileScanner.js`：扫描当前工程目录，获取每个匹配文件的修改时间。
-  - `FileIndexer.js`：按扩展名过滤、按修改时间倒序排序、截取 `count` 个，并给每个文件打上类型标签（Markdown / C# / JSON …）。
-  - `FileSelector.js`：两步交互界面与键盘/鼠标处理，底部固定显示快捷键（含 `c` 打开配置）；编辑器列表和进入第 2 步后向下传递的都是 `EditorType.js` 里的 editorType。
-  - `HerdrOpen.js`：**herdr-open 层**，封装 Herdr 的 `terminal.open`，对外只暴露 `herdrOpen(mode, argv, { folder, name })`（及 `OpenMode`、`herdrOpenTab`、`herdrOpenPane`），调用方不需要知道新标签页（`place: "tab"`）和右侧分屏（`place: "right"`）的区别。
-  - `EditorType.js`：定义可用编辑器类型（`EditorType.VIM` / `CODE` / `OBSIDIAN` / `SYSTEM`）、界面展示顺序 `EDITOR_TYPES` 和默认类型 `DEFAULT_EDITOR_TYPE = EditorType.VIM`。
-  - `FileEditor.js`：`class FileEditor` 接口为 `open(file, mode)`（`mode` 默认 `OpenMode.TAB`，或 `OpenMode.PANE`）；`VimEditor`、`VSCodeEditor`、`ObsidianEditor`、`SystemEditor` 分别实现它，`createFileEditor(type, { root })` 按 editorType 创建实例。只有 `VimEditor` 使用 `mode`（经 `herdrOpen` 开标签页或右侧分屏），其它实现忽略 `mode`。各类编辑器不判断操作系统，使用的打开命令均来自 `Platform.js`。
-  - `Platform.js`：**唯一判断操作系统的地方**（读取 `window().platform`）。下游只拿现成的信息：`scanner`（FileScanner：`find` 的 BSD/GNU stat 或 PowerShell）、`systemOpenArgs(path)`（系统默认程序打开命令）、`appOpenArgs(app, path)`（命名 app 打开命令，不支持时为 `null`）、`paneKeyLabel`（`⌘Enter` / `Super+Enter`）。CLI 脚本 `src/bin/file-jumper` 同样只在文件顶部做一次 `uname -s` 判断，之后使用解析好的 `STAT_ARGS`、`OPEN_CMD`、`OBSIDIAN_APP`。
-- 快捷键传递：`FileSelector.onKeyDown` 把 `Enter` 映射为 `OpenMode.TAB`、`Cmd+Enter` 映射为 `OpenMode.PANE`，经 `onPickEditor(type, mode, cx)`（第 2 步）或 `onQuickOpen(index, mode, cx)`（第 1 步，用 `defaultEditor`）传给 `RecentFiles` 的 `openWith(type, file, mode, cx)`。
-- 打开配置（`c`）同样走 `FileEditor` 接口：`createFileEditor(config.defaultEditor || DEFAULT_EDITOR_TYPE).open({ abs: configPath, name: "config.json" })`，默认 `defaultEditor = "vim"`，所以配置在新 Herdr 标签页用 Vim 打开，而不是交给系统默认程序（Xcode 等）。
-- `defaultEditor` 也是第 2 步的初始高亮项（`FileSelector.toEditors(file, config.defaultEditor)`）。
-- `Config.js` 负责 `config` 的初始化、读取与规范化，和 `src/bin/file-jumper` 读取同一个 JSON 文件。
-- 扫描性能：macOS/Linux 使用一次 `find … -exec stat … {} +`（剪枝 `.git`、`node_modules` 及 `exclude`），不逐个文件启动进程；扫描结果在 JS 中按修改时间排序。
